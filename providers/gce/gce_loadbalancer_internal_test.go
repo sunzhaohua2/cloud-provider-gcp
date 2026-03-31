@@ -1168,6 +1168,85 @@ func TestEnsureInternalInstanceGroupsReuseGroups(t *testing.T) {
 	)
 }
 
+func TestEnsureInternalInstanceGroupsSkipEmptyExternalGroups(t *testing.T) {
+	vals := DefaultTestClusterValues()
+	gce, err := fakeGCECloud(vals)
+	require.NoError(t, err)
+	gce.externalInstanceGroupsPrefix = "master"
+
+	// Create nodes in zone A and zone F (simulating master zones a,b,c and worker zones a,b,c,f)
+	nodesA, err := createAndInsertNodes(gce, []string{"test-node-1"}, vals.ZoneName)
+	require.NoError(t, err)
+	zoneFName := "us-central1-f"
+	nodesF, err := createAndInsertNodes(gce, []string{"test-node-2"}, zoneFName)
+	require.NoError(t, err)
+
+	// Create master instance group in zone A with node
+	masterIGName := "master-ig"
+	err = gce.CreateInstanceGroup(&compute.InstanceGroup{Name: masterIGName}, vals.ZoneName)
+	require.NoError(t, err)
+	err = gce.AddInstancesToInstanceGroup(masterIGName, vals.ZoneName, gce.ToInstanceReferences(vals.ZoneName, []string{"test-node-1"}))
+	require.NoError(t, err)
+
+	// Create EMPTY master instance group in zone F
+	// This happens when installer creates master instance groups for all zones in the region,
+	// but master nodes only exist in some zones (e.g., master zones a,b,c; worker zones a,b,c,f)
+	err = gce.CreateInstanceGroup(&compute.InstanceGroup{Name: masterIGName}, zoneFName)
+	require.NoError(t, err)
+	// DO NOT add any instances - this is the bug scenario
+
+	svc := fakeLoadbalancerService(string(LBTypeInternal))
+	svc, err = gce.client.CoreV1().Services(svc.Namespace).Create(context.TODO(), svc, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	_, err = gce.ensureInternalLoadBalancer(
+		vals.ClusterName, vals.ClusterID,
+		svc,
+		nil,
+		append(nodesA, nodesF...),
+	)
+	assert.NoError(t, err)
+
+	backendServiceName := makeBackendServiceName(gce.GetLoadBalancerName(context.TODO(), "", svc), vals.ClusterID, shareBackendService(svc), cloud.SchemeInternal, "TCP", svc.Spec.SessionAffinity)
+	bs, err := gce.GetRegionBackendService(backendServiceName, gce.region)
+	require.NoError(t, err)
+
+	// Helper function for creating instance group references (following project style)
+	igRef := func(zone, name string) string {
+		return fmt.Sprintf("zones/%s/instanceGroups/%s", zone, name)
+	}
+
+	// Verify the empty master-ig in zone F is NOT in backends
+	for _, be := range bs.Backends {
+		assert.NotContains(t, be.Group, igRef(zoneFName, masterIGName),
+			"Backend should not reference empty instance group from zone %s", zoneFName)
+	}
+
+	// Verify that backends were created for zones with actual nodes
+	assert.Greater(t, len(bs.Backends), 0, "Should have at least one backend")
+
+	// Verify zone A's master-ig IS in backends (it has instances)
+	var foundZoneAMasterIG bool
+	for _, be := range bs.Backends {
+		if strings.Contains(be.Group, igRef(vals.ZoneName, masterIGName)) {
+			foundZoneAMasterIG = true
+			break
+		}
+	}
+	assert.True(t, foundZoneAMasterIG,
+		"Expected list of backends to have group %q", igRef(vals.ZoneName, masterIGName))
+
+	// Verify the actual instance in zone A's instance group (extra validation following project style)
+	instances, err := gce.ListInstancesInInstanceGroup(masterIGName, vals.ZoneName, "ALL")
+	require.NoError(t, err)
+	assert.Equal(t, 1, len(instances), "Zone A master instance group should contain one instance")
+	assert.Contains(
+		t,
+		instances[0].Instance,
+		fmt.Sprintf("%s/zones/%s/instances/%s", vals.ProjectID, vals.ZoneName, "test-node-1"),
+	)
+}
+
 func TestEnsureInternalInstanceGroupsDeleted(t *testing.T) {
 	vals := DefaultTestClusterValues()
 	gce, err := fakeGCECloud(vals)

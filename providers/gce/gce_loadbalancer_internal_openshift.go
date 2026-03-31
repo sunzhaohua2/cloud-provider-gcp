@@ -23,6 +23,7 @@ import (
 	"google.golang.org/api/compute/v1"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/klog/v2"
 )
 
 // filterNodesWithExistingExternalInstanceGroups filters out nodes that are already managed by
@@ -139,6 +140,15 @@ func (g *Cloud) evaluateExternalInstanceGroup(ig *compute.InstanceGroup, zone st
 
 	// Extract instance names from the group
 	instanceNames = extractInstanceNamesFromGroup(instances)
+
+	// Skip empty instance groups - they cannot be used as backend service backends
+	// because GCP requires instance groups to have a network, which is only assigned
+	// when at least one instance exists in the group.
+	// This prevents errors like: "Instance group must have a network to be attached to a backend service"
+	if len(instanceNames) == 0 {
+		klog.V(2).Infof("evaluateExternalInstanceGroup(%v, %v): skipping empty instance group", ig.Name, zone)
+		return false, instanceNames, nil
+	}
 
 	// If all instances in this external instance group are also in our zone's node list,
 	// or they all have the node instance prefix, we can reuse this instance group instead
